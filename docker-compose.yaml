@@ -1,0 +1,100 @@
+name: devops-bot
+services:
+  db:
+    image: devops-db:local
+    container_name: devops-db
+    profiles:
+    - app
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: practice_db
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+      REPLICA_HOST: ${REPLICA_HOST:-192.168.56.14}
+    command:
+    - postgres
+    - -c
+    - listen_addresses=*
+    - -c
+    - wal_level=replica
+    - -c
+    - max_wal_senders=10
+    - -c
+    - wal_keep_size=256MB
+    - -c
+    - log_replication_commands=on
+    - -c
+    - logging_collector=on
+    - -c
+    - log_directory=/pglogs
+    - -c
+    - log_filename=postgresql.log
+    - -c
+    - log_rotation_age=0
+    - -c
+    - log_rotation_size=0
+    ports:
+    - ${PRIMARY_HOST:-192.168.56.13}:5432:5432
+    volumes:
+    - db_data:/var/lib/postgresql
+    - db_logs:/pglogs
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U postgres -d practice_db -h 127.0.0.1
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+    - app_network
+    build: ./db
+  bot:
+    image: devops-bot:local
+    container_name: devops-bot
+    profiles:
+    - app
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BOT_ALLOWED_USER_ID: ${BOT_ALLOWED_USER_ID:-}
+      DB_HOST: db
+      DB_NAME: practice_db
+      DB_USER: botuser
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    volumes:
+    - db_logs:/pglogs:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - app_network
+    build: ./bot
+  db_repl:
+    image: devops-db_repl:local
+    container_name: devops-db_repl
+    profiles:
+    - replica
+    restart: unless-stopped
+    environment:
+      PRIMARY_HOST: ${PRIMARY_HOST:-192.168.56.13}
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+    volumes:
+    - replica_data:/var/lib/postgresql
+    networks:
+    - app_network
+    build: ./db_repl
+volumes:
+  db_data: null
+  db_logs: null
+  replica_data: null
+networks:
+  app_network:
+    driver: bridge
