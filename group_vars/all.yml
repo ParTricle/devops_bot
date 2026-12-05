@@ -1,0 +1,15 @@
+---
+pg_version: 18
+pg_cluster: devops
+pg_conf: /etc/postgresql/18/devops
+pg_data: /var/lib/postgresql/18/devops
+pg_standby_data: /var/lib/postgresql/18/devops-standby
+pg_log: /var/log/postgresql/postgresql-18-devops.log
+primary_ip: "{{ hostvars[groups['primary'][0]].ansible_host }}"
+replica_ip: "{{ hostvars[groups['replica'][0]].ansible_host }}"
+bot_ip: "{{ hostvars[groups['bot'][0]].ansible_host }}"
+db_password: "{{ lookup('ansible.builtin.env', 'DB_PASSWORD') }}"
+repl_password: "{{ lookup('ansible.builtin.env', 'REPLICATION_PASSWORD') }}"
+bot_token: "{{ lookup('ansible.builtin.env', 'BOT_TOKEN') }}"
+bot_allowed_user: "{{ lookup('ansible.builtin.env', 'BOT_ALLOWED_USER_ID') }}"
+bot_repo: "{{ lookup('ansible.builtin.env', 'BOT_REPO') }}"

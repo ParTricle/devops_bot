@@ -1,0 +1,227 @@
+---
+- name: Validate deployment inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Require actual token, GitHub URL and simple lab passwords
+      ansible.builtin.assert:
+        that:
+          - bot_token is match('^[0-9]+:[A-Za-z0-9_-]+$')
+          - db_password is match('^[A-Za-z0-9_-]{12,}$')
+          - repl_password is match('^[A-Za-z0-9_-]{12,}$')
+          - bot_repo is match('^https://github[.]com/[^/]+/[^/]+[.]git$')
+          - bot_allowed_user is match('^[0-9]*$')
+        fail_msg: Set BOT_TOKEN, DB_PASSWORD, REPLICATION_PASSWORD, BOT_REPO and optional BOT_ALLOWED_USER_ID in the controller environment.
+      no_log: true
+
+- name: Stop only previous application containers, preserving data and registry
+  hosts: all
+  become: true
+  tasks:
+    - name: Stop known containers if Docker is running
+      ansible.builtin.shell: |
+        if command -v docker >/dev/null && systemctl is-active --quiet docker; then
+          for name in bot db db_repl devops-bot devops-db devops-db_repl; do
+            if docker -H unix:///var/run/docker.sock inspect -f '{% raw %}{{.State.Running}}{% endraw %}' "$name" 2>/dev/null | grep -qx true; then
+              docker -H unix:///var/run/docker.sock stop "$name" || exit 1
+              echo "stopped $name"
+            fi
+          done
+        fi
+      register: stopped
+      changed_when: "'stopped ' in stopped.stdout"
+
+- name: Install native PostgreSQL packages and create dedicated cluster
+  hosts: primary:replica
+  become: true
+  tasks:
+    - name: Install PostgreSQL common first
+      ansible.builtin.apt:
+        name: postgresql-common
+        update_cache: true
+        state: present
+    - name: Prevent creation of an unused default cluster
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql-common/createcluster.conf
+        regexp: '^#?\s*create_main_cluster\s*='
+        line: 'create_main_cluster = false'
+    - name: Install PostgreSQL 18 and ACL support
+      ansible.builtin.apt:
+        name: [postgresql-18, postgresql-client-18, acl]
+        state: present
+    - name: Create isolated devops cluster, never drop other clusters
+      ansible.builtin.command: pg_createcluster 18 devops --port 5432 --start-conf auto
+      args:
+        creates: "{{ pg_conf }}/postgresql.conf"
+    - name: Install replication and logging configuration
+      ansible.builtin.template:
+        src: config-postgresql
+        dest: "{{ pg_conf }}/conf.d/99-devops.conf"
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      register: pg_config
+    - name: Configure authentication
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: "{{ pg_conf }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      register: pg_auth
+    - name: Ensure cluster service is enabled at boot
+      ansible.builtin.systemd_service:
+        name: postgresql
+        enabled: true
+
+- name: Configure primary database
+  hosts: primary
+  become: true
+  tasks:
+    - name: Start primary or restart after config changes
+      ansible.builtin.systemd_service:
+        name: postgresql@18-devops
+        state: "{{ 'restarted' if pg_config.changed or pg_auth.changed else 'started' }}"
+    - name: Create database roles and database
+      become_user: postgres
+      ansible.builtin.command:
+        argv: [psql, -X, -p, '5432', -d, postgres, -v, ON_ERROR_STOP=1, -v, "bot_password={{ db_password }}", -v, "repl_password={{ repl_password }}"]
+        stdin: "{{ lookup('ansible.builtin.file', 'roles.sql') }}"
+      no_log: true
+      changed_when: false
+    - name: Initialize tables, grants and restricted log function
+      become_user: postgres
+      ansible.builtin.command:
+        argv: [psql, -X, -p, '5432', -d, practice_db, -v, ON_ERROR_STOP=1]
+        stdin: "{{ lookup('ansible.builtin.file', 'init.sql') }}"
+      changed_when: false
+
+- name: Bootstrap streaming replica
+  hosts: replica
+  become: true
+  tasks:
+    - name: Create password file for replication
+      ansible.builtin.template:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass-devops
+        owner: postgres
+        group: postgres
+        mode: '0600'
+      no_log: true
+      register: pg_pass
+    - name: Check standby initialization
+      ansible.builtin.stat:
+        path: "{{ pg_standby_data }}/PG_VERSION"
+      register: standby
+    - name: Initialize standby only on first run
+      when: not standby.stat.exists
+      block:
+        - name: Stop dedicated replica service before backup
+          ansible.builtin.systemd_service:
+            name: postgresql@18-devops
+            state: stopped
+        - name: Create fresh backup directory
+          ansible.builtin.file:
+            path: "{{ pg_standby_data }}"
+            state: directory
+            owner: postgres
+            group: postgres
+            mode: '0700'
+        - name: Copy primary with pg_basebackup
+          become_user: postgres
+          ansible.builtin.command:
+            argv: [/usr/lib/postgresql/18/bin/pg_basebackup, -d, "host={{ primary_ip }} port=5432 user=replicator passfile=/var/lib/postgresql/.pgpass-devops application_name=worker2_replica", -D, "{{ pg_standby_data }}", -Fp, -Xs, -R, -w]
+    - name: Set primary connection explicitly for existing and new replicas
+      ansible.builtin.lineinfile:
+        path: "{{ pg_standby_data }}/postgresql.auto.conf"
+        regexp: '^primary_conninfo\s*='
+        line: "primary_conninfo = 'host={{ primary_ip }} port=5432 user=replicator passfile=/var/lib/postgresql/.pgpass-devops application_name=worker2_replica'"
+        owner: postgres
+        group: postgres
+        mode: '0600'
+      register: conninfo
+    - name: Start standby
+      ansible.builtin.systemd_service:
+        name: postgresql@18-devops
+        state: "{{ 'restarted' if pg_config.changed or pg_auth.changed or conninfo.changed or pg_pass.changed else 'started' }}"
+    - name: Verify standby mode
+      become_user: postgres
+      ansible.builtin.command: psql -X -p 5432 -d postgres -Atc 'SELECT pg_is_in_recovery()'
+      register: recovery
+      changed_when: false
+      failed_when: recovery.stdout | trim != 't'
+
+- name: Install and launch bot directly on Ubuntu
+  hosts: bot
+  become: true
+  tasks:
+    - name: Install Python, Git and PostgreSQL adapter
+      ansible.builtin.apt:
+        name: [git, python3, python3-venv, python3-psycopg2, acl]
+        update_cache: true
+        state: present
+    - name: Create dedicated unprivileged user
+      ansible.builtin.user:
+        name: devopsbot
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+    - name: Download bot source from GitHub docker branch
+      ansible.builtin.git:
+        repo: "{{ bot_repo }}"
+        dest: /opt/devops-bot
+        version: docker
+      register: bot_code
+    - name: Create Python venv and install Telegram dependency
+      ansible.builtin.pip:
+        name: 'pyTelegramBotAPI>=4.20,<5'
+        virtualenv: /opt/devops-bot-venv
+        virtualenv_command: python3 -m venv
+        virtualenv_site_packages: true
+    - name: Install protected bot environment
+      ansible.builtin.template:
+        src: bot.env.j2
+        dest: /etc/devops-bot.env
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      register: bot_env
+    - name: Install systemd unit
+      ansible.builtin.copy:
+        src: devops-tg-bot.service
+        dest: /etc/systemd/system/devops-tg-bot.service
+        owner: root
+        group: root
+        mode: '0644'
+      register: bot_unit
+    - name: Start bot and enable autostart
+      ansible.builtin.systemd_service:
+        name: devops-tg-bot
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if bot_code.changed or bot_env.changed or bot_unit.changed else 'started' }}"
+
+- name: Verify primary replication
+  hosts: primary
+  become: true
+  become_user: postgres
+  tasks:
+    - name: Wait for streaming standby
+      ansible.builtin.command: >-
+        psql -X -p 5432 -d postgres -Atc
+        "SELECT count(*) FROM pg_stat_replication WHERE application_name='worker2_replica' AND state='streaming' AND sync_state='async'"
+      register: streaming
+      changed_when: false
+      until: streaming.stdout | trim == '1'
+      retries: 15
+      delay: 4
+    - name: Display replication state
+      ansible.builtin.command: >-
+        psql -X -p 5432 -d postgres -c
+        "SELECT application_name,client_addr,state,sync_state FROM pg_stat_replication"
+      register: repl_state
+      changed_when: false
+    - ansible.builtin.debug:
+        var: repl_state.stdout_lines

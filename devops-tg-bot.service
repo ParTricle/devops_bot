@@ -1,0 +1,15 @@
+[Unit]
+Description=DevOps practice Telegram bot
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=devopsbot
+Group=devopsbot
+WorkingDirectory=/opt/devops-bot/bot
+EnvironmentFile=/etc/devops-bot.env
+ExecStart=/opt/devops-bot-venv/bin/python -u bot.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target

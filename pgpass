@@ -1,0 +1,1 @@
+{{ primary_ip }}:5432:replication:replicator:{{ repl_password }}
